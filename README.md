@@ -1,6 +1,6 @@
 # LINE ↔ Discord Sync
 
-A two-way messaging bridge built with Cloudflare Workers. Pair LINE chats with Discord channels or direct messages, then relay text and supported attachments between them.
+A two-way messaging bridge using Cloudflare Workers and a small persistent Discord gateway service. Pair LINE chats with Discord channels or direct messages, then relay text and supported attachments between them.
 
 Made with ❤️ by **Pitichod**.
 
@@ -49,6 +49,7 @@ In a Discord server, `/pair` requires **Manage Channels**, **Manage Server**, or
 
 - Node.js and npm
 - A Cloudflare account with Workers and Durable Objects enabled
+- An always-on host with Docker for `gateway/` (for example, a Raspberry Pi)
 - A Discord application and bot
 - A LINE Official Account with a Messaging API channel
 
@@ -80,9 +81,43 @@ Run each command and enter the value when Wrangler prompts you:
 npx wrangler secret put LINE_CHANNEL_SECRET
 npx wrangler secret put LINE_CHANNEL_ACCESS_TOKEN
 npx wrangler secret put DISCORD_BOT_TOKEN
+npx wrangler secret put GATEWAY_RELAY_SECRET
 ```
 
 Do not put these tokens in `wrangler.jsonc`, `.dev.vars`, or committed files. Cloudflare documents encrypted Worker secrets in its [Workers secrets guide](https://developers.cloudflare.com/workers/configuration/secrets/).
+
+### Persistent Discord gateway
+
+The Worker handles LINE webhooks, Discord slash commands, pairings, and message relay.
+The `gateway/` service keeps the outbound Discord WebSocket on your own host and
+forwards human `MESSAGE_CREATE` events over authenticated HTTPS to `/gateway/message`.
+It exposes no inbound port. Existing pairings remain in the same Durable Object
+namespace and do not need to be recreated.
+
+Generate a separate relay secret with `openssl rand -hex 32`. Use the same value
+for the Worker's `GATEWAY_RELAY_SECRET` and the gateway's private `.env`.
+After deploying the Worker, copy `gateway/.env.example` to `gateway/.env` and supply
+the deployed Worker URL, shared relay secret, and your Discord bot token. Then:
+
+```sh
+cd gateway
+chmod 600 .env
+docker compose up -d --build
+docker compose logs --tail 30
+```
+
+The service uses Discord.js for heartbeats, reconnects, and session resumption.
+Failed HTTP deliveries retry in order with bounded backoff and a stable LINE retry
+key to avoid duplicate pushes. Up to 500 events are buffered in memory, for at most
+23 hours; permanent validation errors are discarded. Queued messages can be lost
+on host or container restart. Message bodies and credentials are not logged or
+persisted to a disk queue. Keep the private environment file out of Git and builds.
+
+Do not move the Discord WebSocket back into the Durable Object: outbound sockets
+prevent hibernation and consume duration even without chat traffic. The Worker
+contains no persistent socket and clears heartbeat alarms left by older versions.
+This reduces idle duration; normal requests, storage, and other account projects
+still consume Cloudflare's shared quotas.
 
 ### 3. Set the Discord application public key
 

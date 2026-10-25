@@ -1,6 +1,6 @@
 # Privacy Notice
 
-Last updated: October 21, 2026
+Last updated: October 25, 2026
 
 This notice describes the hosted LINE ↔ Discord Sync service operated by Pitichod. If you run your own deployment, you are responsible for the data handled by your deployment and for publishing an appropriate privacy notice.
 
@@ -8,7 +8,7 @@ This notice describes the hosted LINE ↔ Discord Sync service operated by Pitic
 
 When a chat is paired, the service receives messages and supported attachments from LINE or Discord so it can relay them to the paired chat. This can include message text, file or image contents, usernames, profile names and images, platform user and chat identifiers, and reply information. Discord message content access is enabled because relaying message text is a core feature.
 
-The Worker processes message contents to relay them. The bridge does not intentionally save message text or attachment contents in its own Durable Object storage. LINE, Discord, Cloudflare, and any linked file hosting service may process or retain data under their own terms and privacy practices.
+The operator's gateway host receives Discord events and forwards them over authenticated HTTPS to the Worker. Failed deliveries may be held temporarily in gateway memory (up to 500 events, for at most 23 hours); they are not written to a disk queue. The Worker processes message contents to relay them. The bridge does not intentionally save message text or attachment contents in its own Durable Object storage. LINE, Discord, Cloudflare, and any linked file hosting service may process or retain data under their own terms and privacy practices.
 
 ## Data saved by the bridge
 
@@ -32,7 +32,7 @@ Unpairing does not erase messages already delivered to LINE or Discord, provider
 
 ## Security and changes
 
-The operator uses Cloudflare Worker secrets for platform credentials and limits stored reply links. No internet service can guarantee perfect security or uninterrupted availability. This notice may be updated as the project changes; the date above indicates the latest revision.
+The operator uses Cloudflare Worker secrets and a private gateway-host environment file for platform credentials and limits stored reply links. No internet service can guarantee perfect security or uninterrupted availability. This notice may be updated as the project changes; the date above indicates the latest revision.
 
 ## Applicable requirements
 

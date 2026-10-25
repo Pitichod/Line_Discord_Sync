@@ -1,0 +1,7 @@
+{
+  "name": "line-discord-gateway",
+  "private": true,
+  "type": "module",
+  "scripts": { "start": "node index.js", "test": "node --test" },
+  "dependencies": { "discord.js": "14.27.0" }
+}

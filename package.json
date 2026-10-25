@@ -4,6 +4,7 @@
   "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
   "scripts": {
+    "test": "node --test test/*.test.js && npm --prefix gateway test",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
     "register-commands": "node scripts/register-commands.mjs"

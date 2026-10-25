@@ -22,6 +22,10 @@ export default {
       return new Response("Not found", { status: 404 });
     }
 
+    if (url.pathname === "/gateway/message") {
+      return handleGatewayMessage(request, env);
+    }
+
     if (url.pathname === "/discord-interactions") {
       return handleDiscordInteraction(request, env);
     }
@@ -67,6 +71,35 @@ export default {
     return new Response("OK", { status: 200 });
   },
 };
+
+export async function gatewayAuthorized(request, secret) {
+  if (typeof secret !== "string" || secret.length < 32) return false;
+  const supplied = request.headers.get("authorization");
+  if (!supplied) return false;
+  const digest = async text => new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)));
+  const [a, b] = await Promise.all([digest(supplied), digest(`Bearer ${secret}`)]);
+  return a.reduce((diff, value, i) => diff | (value ^ b[i]), 0) === 0;
+}
+
+async function handleGatewayMessage(request, env) {
+  if (!await gatewayAuthorized(request, env.GATEWAY_RELAY_SECRET)) return new Response("Unauthorized", { status: 401 });
+  let message;
+  try {
+    message = JSON.parse(await readBodyLimited(request, MAX_LINE_WEBHOOK_BYTES));
+  } catch (error) {
+    return new Response("Invalid message", { status: error instanceof BodyTooLargeError ? 413 : 400 });
+  }
+  if (!/^\d{1,25}$/.test(message?.id || "") || !/^\d{1,25}$/.test(message?.channel_id || "") ||
+      !/^\d{1,25}$/.test(message?.author?.id || "") ||
+      (message.content !== undefined && typeof message.content !== "string") ||
+      (message.attachments !== undefined && !Array.isArray(message.attachments))) {
+    return new Response("Invalid message", { status: 400 });
+  }
+  const bridge = env.BRIDGE.get(env.BRIDGE.idFromName("main"));
+  return bridge.fetch("https://bridge/discord-message", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(message),
+  });
+}
 
 async function handleDiscordInteraction(request, env) {
   if (!env.DISCORD_PUBLIC_KEY || !env.DISCORD_BOT_TOKEN) {
@@ -145,18 +178,17 @@ export class DiscordGateway extends DurableObject {
     super(ctx, env);
     this.ctx = ctx;
     this.env = env;
-    this.socket = null;
-    this.sequence = null;
-    this.botUserId = null;
-    this.heartbeatMs = 45_000;
-    this.lastHeartbeatAck = true;
-    this.reconnectDelayMs = 5_000;
   }
 
   async fetch(request) {
     const url = new URL(request.url);
     if (request.method !== "POST") {
       return new Response("Not found", { status: 404 });
+    }
+    if (url.pathname === "/discord-message") {
+      const message = await request.json();
+      if (!message.author?.bot) await this.handleDiscordMessage(message);
+      return Response.json({ ok: true });
     }
     if (url.pathname === "/pair-code") {
       const body = await request.json();
@@ -184,7 +216,6 @@ export class DiscordGateway extends DurableObject {
     const event = await request.json();
     console.log("Handling LINE event", { messageType: event.message?.type, sourceType: event.source?.type || "unknown" });
     await this.migrateLegacyPair();
-    await this.ensureConnected();
     await this.relayLineEvent(event);
     return new Response("OK");
   }
@@ -272,92 +303,10 @@ export class DiscordGateway extends DurableObject {
     await this.ctx.storage.delete("lineTarget");
   }
 
+  // Remove legacy heartbeat alarms after deployment. No socket or timer keeps
+  // this object awake: the persistent Discord connection runs on the Pi.
   async alarm() {
-    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
-      await this.connectGateway();
-      await this.ctx.storage.setAlarm(Date.now() + this.reconnectDelayMs);
-      return;
-    }
-    if (!this.lastHeartbeatAck) {
-      this.socket.close(4000, "Heartbeat acknowledgement timeout");
-      await this.ctx.storage.setAlarm(Date.now() + this.reconnectDelayMs);
-      return;
-    }
-    this.lastHeartbeatAck = false;
-    this.sendGateway({ op: 1, d: this.sequence });
-    await this.ctx.storage.setAlarm(Date.now() + this.heartbeatMs);
-  }
-
-  async ensureConnected() {
-    if (!this.socket || this.socket.readyState > WebSocket.OPEN) {
-      await this.connectGateway();
-    }
-    if (!(await this.ctx.storage.getAlarm())) {
-      await this.ctx.storage.setAlarm(Date.now() + this.reconnectDelayMs);
-    }
-  }
-
-  async connectGateway() {
-    if (this.socket && this.socket.readyState <= WebSocket.OPEN) return;
-    const socket = new WebSocket("wss://gateway.discord.gg/?v=10&encoding=json");
-    this.socket = socket;
-    socket.addEventListener("message", (event) => this.onGatewayMessage(event.data));
-    socket.addEventListener("close", async () => {
-      console.warn("Discord Gateway socket closed");
-      this.socket = null;
-      await this.ctx.storage.setAlarm(Date.now() + this.reconnectDelayMs);
-    });
-    socket.addEventListener("error", () => {
-      console.error("Discord Gateway socket error");
-      try { socket.close(); } catch { /* already closed */ }
-    });
-  }
-
-  async onGatewayMessage(raw) {
-    let packet;
-    try { packet = JSON.parse(raw); } catch { return; }
-    if (packet.s !== null && packet.s !== undefined) this.sequence = packet.s;
-
-    if (packet.op === 10) {
-      console.log("Discord Gateway connected; identifying bot");
-      this.heartbeatMs = packet.d.heartbeat_interval;
-      this.sendGateway({
-        op: 2,
-        d: {
-          token: this.env.DISCORD_BOT_TOKEN,
-          intents: 1 | 512 | 4096 | 32768,
-          properties: { os: "cloudflare-workers", browser: "line-discord-sync", device: "line-discord-sync" },
-        },
-      });
-      this.lastHeartbeatAck = true;
-      await this.ctx.storage.setAlarm(Date.now() + this.heartbeatMs);
-      return;
-    }
-    if (packet.op === 11) {
-      this.lastHeartbeatAck = true;
-      return;
-    }
-    if (packet.op === 7 || packet.op === 9) {
-      this.socket?.close(4000, "Discord requested reconnect");
-      await this.ctx.storage.setAlarm(Date.now() + this.reconnectDelayMs);
-      return;
-    }
-    if (packet.op !== 0) return;
-
-    if (packet.t === "READY") {
-      this.botUserId = packet.d.user?.id;
-      console.log("Discord bot ready");
-      return;
-    }
-    if (packet.t === "MESSAGE_CREATE") {
-      const message = packet.d;
-      if (message.author?.bot || message.author?.id === this.botUserId) return;
-      await this.handleDiscordMessage(message);
-    }
-  }
-
-  sendGateway(packet) {
-    if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(packet));
+    await this.ctx.storage.deleteAlarm();
   }
 
   async handleDiscordMessage(message) {
@@ -612,22 +561,40 @@ export class DiscordGateway extends DurableObject {
     }
     if (quoteToken) messages[0].quoteToken = quoteToken;
 
-    const response = await fetch("https://api.line.me/v2/bot/message/push", {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${this.env.LINE_CHANNEL_ACCESS_TOKEN}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ to: target, messages: messages.slice(0, 5) }),
-    });
-    if (!response.ok) console.error("LINE push failed", response.status);
-    else {
-      const result = await response.json();
-      const sentMessages = result.sentMessages || [];
-      const lineMessageIds = sentMessages.map((sent) => sent.id).filter(Boolean);
-      const lineQuoteToken = sentMessages.find((sent) => sent.quoteToken)?.quoteToken || null;
-      await this.saveReplyMapping(target, lineMessageIds, message.id, lineQuoteToken);
-      console.log("Discord message sent to LINE");
+    // LINE retains accepted retry keys for 24 hours, preventing duplicate
+    // deliveries if the gateway retries after a lost HTTP acknowledgement.
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(`discord:${message.id}`)));
+    hash[6] = (hash[6] & 0x0f) | 0x50;
+    hash[8] = (hash[8] & 0x3f) | 0x80;
+    const hex = Array.from(hash.slice(0, 16), b => b.toString(16).padStart(2, "0")).join("");
+    const retryKey = `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const response = await fetch("https://api.line.me/v2/bot/message/push", {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          authorization: `Bearer ${this.env.LINE_CHANNEL_ACCESS_TOKEN}`,
+          "content-type": "application/json",
+          "x-line-retry-key": retryKey,
+        },
+        body: JSON.stringify({ to: target, messages: messages.slice(0, 5) }),
+      });
+      const alreadyAccepted = response.status === 409 && response.headers.has("x-line-accepted-request-id");
+      if (!response.ok && !alreadyAccepted) {
+        await response.body?.cancel();
+        throw new Error(`LINE push failed: ${response.status}`);
+      } else {
+        const result = await response.json();
+        const sentMessages = result.sentMessages || [];
+        const lineMessageIds = sentMessages.map((sent) => sent.id).filter(Boolean);
+        const lineQuoteToken = sentMessages.find((sent) => sent.quoteToken)?.quoteToken || null;
+        await this.saveReplyMapping(target, lineMessageIds, message.id, lineQuoteToken);
+        console.log("Discord message sent to LINE");
+      }
+    } finally {
+      clearTimeout(timer);
     }
   }
 
