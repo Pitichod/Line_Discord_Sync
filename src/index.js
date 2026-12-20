@@ -356,7 +356,15 @@ export class DiscordGateway extends DurableObject {
       console.log("LINE reply mapping lookup", { found: Boolean(replyToDiscordId) });
     }
     const parts = [];
-    if (message.type === "text" && message.text) parts.push(message.text);
+    if (message.type === "text" && message.text) {
+      parts.push(message.text);
+    } else if (message.type === "sticker") {
+      parts.push("[Sticker]");
+    } else if (message.type === "location") {
+      parts.push(message.address ? `[Location: ${message.address}]` : "[Location]");
+    } else if (!["image", "video", "audio", "file"].includes(message.type)) {
+      parts.push(`[Unsupported message: ${message.type || "unknown"}]`);
+    }
     const content = parts.join("\n").slice(0, 1900);
 
     if (["image", "video", "audio", "file"].includes(message.type)) {
@@ -599,7 +607,10 @@ export class DiscordGateway extends DurableObject {
   }
 
   async postDiscordLineMessage(channelId, content, file, profile, replyToMessageId = null) {
-    const prefix = `**${profile.displayName || "LINE user"} (LINE)**`;
+    const safeDisplayName = String(profile.displayName || "LINE user")
+      .replace(/[\r\n]+/g, " ")
+      .replace(/([\\*_~`[\]()>])/g, "\\$1");
+    const prefix = `**${safeDisplayName} (LINE)**`;
     const fallbackContent = content ? `${prefix}\n${content}` : prefix;
     // Discord's incoming webhook API doesn't support message_reference; use the bot API for native replies.
     if (replyToMessageId) {
@@ -611,7 +622,7 @@ export class DiscordGateway extends DurableObject {
       const webhook = await this.getOrCreateLineWebhook(channelId);
       if (webhook) {
         const username = `${profile.displayName || "LINE user"} (LINE)`.slice(0, 80);
-        const sent = await this.executeLineWebhook(webhook, content, file, username, profile.pictureUrl);
+        const sent = await this.executeLineWebhook(channelId, webhook, content, file, username, profile.pictureUrl);
         if (sent) return sent;
       }
     }
@@ -687,7 +698,7 @@ export class DiscordGateway extends DurableObject {
     await this.ctx.storage.delete(key);
   }
 
-  async executeLineWebhook(webhook, content, file, username, avatarUrl) {
+  async executeLineWebhook(channelId, webhook, content, file, username, avatarUrl, retried = false) {
     try {
       const form = new FormData();
       const payload = { username, content, allowed_mentions: { parse: [] } };
@@ -699,6 +710,11 @@ export class DiscordGateway extends DurableObject {
         body: form,
       });
       if (!response.ok) {
+        if (!retried && (response.status === 404 || response.status === 401)) {
+          await this.ctx.storage.delete(`line-webhook:${channelId}`);
+          const fresh = await this.getOrCreateLineWebhook(channelId);
+          if (fresh) return this.executeLineWebhook(channelId, fresh, content, file, username, avatarUrl, true);
+        }
         console.warn("Discord LINE webhook send failed; using bot message instead", response.status);
         return false;
       }
